@@ -1,126 +1,301 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ -f "composer.json" ]] && grep -Eq 'ext-sqlsrv|ext-pdo_sqlsrv|sqlsrv' "composer.json"; then
+CURL_OPTS=(-fsSL --retry 5 --retry-delay 2 --retry-connrefused --connect-timeout 30 --max-time 120)
 
-    LAYERS_DIR=$1
+curl_get() {
+    local url=""
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            http://*|https://*) url="$arg" ;;
+        esac
+    done
+    if [[ -n "$url" ]]; then
+        echo "-----> Fetching ${url}" >&2
+    fi
+    curl "${CURL_OPTS[@]}" "$@"
+}
 
-    # 1. Name your layer explicitly
-    LAYER_NAME="pdo"
-    PDO_LAYER="$LAYERS_DIR/$LAYER_NAME"
+require_ubuntu_amd64() {
+    local os_id arch
+    # shellcheck disable=SC1091
+    os_id=$(. /etc/os-release && printf '%s' "${ID:-}")
+    arch=$(uname -m)
+    case "$arch" in
+        x86_64|amd64) arch="amd64" ;;
+        *)
+            echo "ERROR: Unsupported architecture '${arch}'. This buildpack only supports Ubuntu amd64."
+            exit 1
+            ;;
+    esac
+    if [[ "$os_id" != "ubuntu" ]]; then
+        echo "ERROR: Unsupported platform '${os_id:-unknown}'. This buildpack only supports Ubuntu amd64."
+        exit 1
+    fi
+    printf '%s' "$arch"
+}
 
-    echo "---> Initializing PDO SQLSRV Buildpack Layer"
+load_ubuntu_release() {
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    if [[ -z "${VERSION_ID:-}" || -z "${VERSION_CODENAME:-}" ]]; then
+        echo "ERROR: /etc/os-release is missing VERSION_ID or VERSION_CODENAME."
+        exit 1
+    fi
+}
 
+resolve_msodbcsql18_deb_url() {
+    local version_id="$1"
+    local index_url deb
+    index_url="https://packages.microsoft.com/ubuntu/${version_id}/prod/pool/main/m/msodbcsql18/"
+    if ! deb=$(curl_get "$index_url" | grep -oE 'msodbcsql18_[^"<> ]+_amd64\.deb' | sort -V | tail -1) \
+        || [[ -z "$deb" ]]; then
+        echo "ERROR: No msodbcsql18 amd64 package found for Ubuntu ${version_id} at ${index_url}"
+        exit 1
+    fi
+    printf '%s%s\n' "$index_url" "$deb"
+}
 
-    # Write the TOML file to $LAYERS_DIR/pdo.toml (NOT inside $PDO_LAYER)
-    cat > "${PDO_LAYER}.toml" <<EOF
+# Resolve an amd64 .deb Filename from Ubuntu Packages indexes (HTTP), avoiding
+# packages.ubuntu.com which is often slow or blocked in CNB build networks.
+resolve_ubuntu_deb_filename() {
+    local package="$1"
+    local codename="$2"
+    local suite index_url filename candidate tmp_gz
+    local -a filenames=()
+
+    for suite in "${codename}-updates" "${codename}-security" "${codename}"; do
+        index_url="http://archive.ubuntu.com/ubuntu/dists/${suite}/main/binary-amd64/Packages.gz"
+        echo "-----> Resolving ${package} via ${index_url}" >&2
+        tmp_gz=$(mktemp)
+        if curl_get "$index_url" -o "$tmp_gz"; then
+            candidate=$(
+                gunzip -c "$tmp_gz" \
+                    | awk -v pkg="$package" '
+                        $1 == "Package:" && $2 == pkg {inpkg=1; next}
+                        inpkg && $1 == "Filename:" {print $2; exit}
+                        inpkg && NF == 0 {inpkg=0}
+                    ' || true
+            )
+            if [[ -n "$candidate" ]]; then
+                filenames+=("$candidate")
+            fi
+        fi
+        rm -f "$tmp_gz"
+    done
+
+    if [[ ${#filenames[@]} -eq 0 ]]; then
+        echo "ERROR: No ${package} amd64 package found in Ubuntu ${codename} Packages indexes."
+        exit 1
+    fi
+
+    # Prefer the lexicographically latest path (usually the highest revision).
+    filename=$(printf '%s\n' "${filenames[@]}" | sort -V | tail -1)
+    printf '%s\n' "$filename"
+}
+
+resolve_ubuntu_deb_url() {
+    local package="$1"
+    local codename="$2"
+    local filename mirror url
+    filename=$(resolve_ubuntu_deb_filename "$package" "$codename")
+
+    for mirror in \
+        "http://archive.ubuntu.com/ubuntu" \
+        "http://security.ubuntu.com/ubuntu" \
+        "https://mirrors.edge.kernel.org/ubuntu"
+    do
+        url="${mirror}/${filename}"
+        echo "-----> Probing ${url}" >&2
+        if curl -fsSIL --connect-timeout 15 --max-time 45 -o /dev/null "$url"; then
+            printf '%s\n' "$url"
+            return 0
+        fi
+    done
+    echo "ERROR: Resolved ${package} as ${filename} for Ubuntu ${codename}, but no mirror returned the package."
+    exit 1
+}
+
+extract_deb_data() {
+    local deb_path="$1"
+    local workdir
+    workdir=$(dirname "$deb_path")
+    (
+        cd "$workdir"
+        ar x "$(basename "$deb_path")"
+        if [[ -f data.tar.zst ]]; then
+            if tar --zstd -xf data.tar.zst 2>/dev/null; then
+                :
+            elif command -v zstd >/dev/null 2>&1; then
+                zstd -dc data.tar.zst | tar -xf -
+            else
+                echo "ERROR: Cannot extract data.tar.zst from $(basename "$deb_path") (zstd unavailable)."
+                exit 1
+            fi
+        elif [[ -f data.tar.xz ]]; then
+            tar -xJf data.tar.xz
+        elif [[ -f data.tar.gz ]]; then
+            tar -xzf data.tar.gz
+        elif [[ -f data.tar ]]; then
+            tar -xf data.tar
+        else
+            echo "ERROR: No data.tar.* found after extracting $(basename "$deb_path")."
+            exit 1
+        fi
+    )
+}
+
+list_msphpsql_linux_tarball_urls() {
+    curl_get "https://api.github.com/repos/microsoft/msphpsql/releases?per_page=30" \
+        | grep -oE 'https://github.com/microsoft/msphpsql/releases/download/v[^"]+/Linux_[^"]+RTW\.tar\.gz' \
+        | awk '!seen[$0]++'
+}
+
+download_msphpsql_for_php() {
+    local dest_dir="$1"
+    local php_ext_suffix="$2"
+    local php_version="$3"
+    local url tmp_dir
+
+    while IFS= read -r url; do
+        [[ -z "$url" ]] && continue
+        tmp_dir=$(mktemp -d)
+        echo "-----> Trying msphpsql artifact: ${url}"
+        if curl_get "$url" | tar -xz -C "$tmp_dir" --strip-components=1 \
+            && [[ -f "$tmp_dir/Linux/PDO_SQLSRV_${php_ext_suffix}.so" ]] \
+            && [[ -f "$tmp_dir/Linux/SQLSRV_${php_ext_suffix}.so" ]]; then
+            rm -rf "$dest_dir"
+            mv "$tmp_dir" "$dest_dir"
+            echo "-----> Using msphpsql artifact: ${url}"
+            return 0
+        fi
+        rm -rf "$tmp_dir"
+    done < <(list_msphpsql_linux_tarball_urls)
+
+    echo "ERROR: No msphpsql Linux RTW release provides non-thread-safe extensions for PHP ${php_version}."
+    exit 1
+}
+
+# Detection already required a SQLSRV marker in composer.json; install unconditionally.
+LAYERS_DIR="${CNB_LAYERS_DIR:-${1:?layers directory required}}"
+
+# 1. Name your layer explicitly
+LAYER_NAME="pdo"
+PDO_LAYER="$LAYERS_DIR/$LAYER_NAME"
+
+echo "---> Initializing PDO SQLSRV Buildpack Layer"
+
+ARCH=$(require_ubuntu_amd64)
+load_ubuntu_release
+echo "-----> Platform: Ubuntu ${VERSION_ID} (${VERSION_CODENAME}) ${ARCH}"
+
+# Write the TOML file to $LAYERS_DIR/pdo.toml (NOT inside $PDO_LAYER)
+cat > "${PDO_LAYER}.toml" <<EOF
 [types]
 build = true
 cache = true
 launch = true
 EOF
 
-    echo "-----> Downloading and compiling custom extension from source"
+echo "-----> Downloading and compiling custom extension from source"
 
-    # 2. Setup PATH and PHP checks
-    #export PATH="$BUILD_DIR/.heroku/php/bin:$PATH"
+if ! command -v php-config &> /dev/null; then
+    echo "ERROR: PHP configuration not found. Ensure the PHP buildpack runs before this one."
+    exit 1
+fi
+EXT_DIR=$(php-config --extension-dir)
+PHP_VERSION=$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')
+PHP_EXT_SUFFIX="${PHP_VERSION}_NTS"
 
-    if ! command -v php-config &> /dev/null; then
-        echo "ERROR: PHP configuration not found. Ensure the PHP buildpack runs before this one."
-        exit 1
-    fi
-    EXT_DIR=$(php-config --extension-dir)
-    PHP_VERSION=$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')
-    PHP_EXT_SUFFIX="${PHP_VERSION}_NTS"
+# 3. Download MS SQL Extensions (resolve a release that ships this PHP NTS build)
+EXT_SRC="/tmp/custom-ext"
+download_msphpsql_for_php "$EXT_SRC" "$PHP_EXT_SUFFIX" "$PHP_VERSION"
+cp "$EXT_SRC/Linux/PDO_SQLSRV_${PHP_EXT_SUFFIX}.so" "$EXT_DIR/php_pdo_sqlsrv.so"
+cp "$EXT_SRC/Linux/SQLSRV_${PHP_EXT_SUFFIX}.so" "$EXT_DIR/php_sqlsrv.so"
 
-    # 3. Download MS SQL Extensions
-    EXT_SRC="/tmp/custom-ext"
-    mkdir -p "$EXT_SRC"
-    curl -fsSL --retry 3 --retry-connrefused --connect-timeout 10 https://github.com/microsoft/msphpsql/releases/download/v5.13.2/Linux_5.13.2RTW.tar.gz | tar -xz -C "$EXT_SRC" --strip-components=1
-    if [[ ! -f "$EXT_SRC/Linux/PDO_SQLSRV_${PHP_EXT_SUFFIX}.so" || ! -f "$EXT_SRC/Linux/SQLSRV_${PHP_EXT_SUFFIX}.so" ]]; then
-        echo "ERROR: msphpsql 5.13.2 does not provide non-thread-safe extensions for PHP ${PHP_VERSION}."
-        exit 1
-    fi
-    cp "$EXT_SRC/Linux/PDO_SQLSRV_${PHP_EXT_SUFFIX}.so" "$EXT_DIR/php_pdo_sqlsrv.so"
-    cp "$EXT_SRC/Linux/SQLSRV_${PHP_EXT_SUFFIX}.so" "$EXT_DIR/php_sqlsrv.so"
+# 4. Download and extract unixODBC libs and Microsoft ODBC Driver 18
+mkdir -p "$EXT_SRC/libodbc" "$EXT_SRC/libodbcinst" "$EXT_SRC/msodbcsql"
 
-    # 4. Download and extract unixODBC libs and the actual Microsoft ODBC Driver for SQL Server (msodbcsql18)
-    mkdir -p "$EXT_SRC/libodbc" "$EXT_SRC/libodbcinst" "$EXT_SRC/msodbcsql"
-    curl -fsSL --retry 3 --retry-connrefused --connect-timeout 10 https://mirrors.edge.kernel.org/ubuntu/pool/main/u/unixodbc/libodbc2_2.3.9-5_amd64.deb -o "$EXT_SRC/libodbc/libodbc.deb"
-    curl -fsSL --retry 3 --retry-connrefused --connect-timeout 10 https://mirrors.edge.kernel.org/ubuntu/pool/main/u/unixodbc/libodbcinst2_2.3.9-5ubuntu0.1_amd64.deb -o "$EXT_SRC/libodbcinst/libodbcinst.deb"
-    UBUNTU_RELEASE=$(grep VERSION_ID /etc/os-release | cut -d '"' -f 2)
-    curl -fsSL --retry 3 --retry-connrefused --connect-timeout 10 "https://packages.microsoft.com/ubuntu/${UBUNTU_RELEASE}/prod/pool/main/m/msodbcsql18/msodbcsql18_18.6.2.1-1_amd64.deb" -o "$EXT_SRC/msodbcsql/msodbcsql18.deb"
+LIBODBC_URL=$(resolve_ubuntu_deb_url "libodbc2" "$VERSION_CODENAME")
+LIBODBCINST_URL=$(resolve_ubuntu_deb_url "libodbcinst2" "$VERSION_CODENAME")
+MSODBCSQL_URL=$(resolve_msodbcsql18_deb_url "$VERSION_ID")
+echo "-----> unixODBC libodbc2: ${LIBODBC_URL}"
+echo "-----> unixODBC libodbcinst2: ${LIBODBCINST_URL}"
+echo "-----> msodbcsql18: ${MSODBCSQL_URL}"
 
-    cd "$EXT_SRC/libodbc" && ar x libodbc.deb && tar --zstd -xf data.tar.zst
-    cp ./usr/lib/x86_64-linux-gnu/libodbc.so* "$EXT_DIR/"
+curl_get "$LIBODBC_URL" -o "$EXT_SRC/libodbc/libodbc.deb"
+curl_get "$LIBODBCINST_URL" -o "$EXT_SRC/libodbcinst/libodbcinst.deb"
+curl_get "$MSODBCSQL_URL" -o "$EXT_SRC/msodbcsql/msodbcsql18.deb"
 
-    cd "$EXT_SRC/libodbcinst" && ar x libodbcinst.deb && tar --zstd -xf data.tar.zst
-    cp ./usr/lib/x86_64-linux-gnu/libodbcinst.so* "$EXT_DIR/"
+extract_deb_data "$EXT_SRC/libodbc/libodbc.deb"
+cp "$EXT_SRC/libodbc"/usr/lib/x86_64-linux-gnu/libodbc.so* "$EXT_DIR/"
 
-    cd "$EXT_SRC/msodbcsql" && ar x msodbcsql18.deb && tar -xJf data.tar.xz
-    # Keep the driver and its resource files in the relative layout expected
-    # by libmsodbcsql (lib64/../share/resources/en_US/msodbcsqlr18.rll).
-    MSODBC_LAYER_DIR="$PDO_LAYER/msodbcsql18"
-    MSODBC_LIB_DIR="$MSODBC_LAYER_DIR/lib64"
-    MSODBC_RESOURCE_DIR="$MSODBC_LAYER_DIR/share/resources/en_US"
-    mkdir -p "$MSODBC_LIB_DIR" "$MSODBC_RESOURCE_DIR"
-    cp ./opt/microsoft/msodbcsql18/lib64/libmsodbcsql-18*.so* "$MSODBC_LIB_DIR/"
-    cp ./opt/microsoft/msodbcsql18/share/resources/en_US/msodbcsqlr18.rll "$MSODBC_RESOURCE_DIR/"
+extract_deb_data "$EXT_SRC/libodbcinst/libodbcinst.deb"
+cp "$EXT_SRC/libodbcinst"/usr/lib/x86_64-linux-gnu/libodbcinst.so* "$EXT_DIR/"
 
-    # Register it with unixODBC via a self-contained odbcinst.ini (no root/apt needed)
-    ODBC_CONF_DIR="$PDO_LAYER/odbc"
-    mkdir -p "$ODBC_CONF_DIR"
-    DRIVER_SO_PATH=$(find "$MSODBC_LIB_DIR" -maxdepth 1 -type f -name 'libmsodbcsql-18*.so.*' -print -quit)
-    if [[ -z "$DRIVER_SO_PATH" ]]; then
-        echo "ERROR: Microsoft ODBC Driver library was not found after extraction."
-        exit 1
-    fi
-    if [[ ! -f "$MSODBC_RESOURCE_DIR/msodbcsqlr18.rll" ]]; then
-        echo "ERROR: Microsoft ODBC Driver resource file was not found after extraction."
-        exit 1
-    fi
-    DRIVER_SO=$(basename "$DRIVER_SO_PATH")
-    cat > "$ODBC_CONF_DIR/odbcinst.ini" <<EOF
+extract_deb_data "$EXT_SRC/msodbcsql/msodbcsql18.deb"
+# Keep the driver and its resource files in the relative layout expected
+# by libmsodbcsql (lib64/../share/resources/en_US/msodbcsqlr18.rll).
+MSODBC_LAYER_DIR="$PDO_LAYER/msodbcsql18"
+MSODBC_LIB_DIR="$MSODBC_LAYER_DIR/lib64"
+MSODBC_RESOURCE_DIR="$MSODBC_LAYER_DIR/share/resources/en_US"
+mkdir -p "$MSODBC_LIB_DIR" "$MSODBC_RESOURCE_DIR"
+cp "$EXT_SRC/msodbcsql"/opt/microsoft/msodbcsql18/lib64/libmsodbcsql-18*.so* "$MSODBC_LIB_DIR/"
+cp "$EXT_SRC/msodbcsql"/opt/microsoft/msodbcsql18/share/resources/en_US/msodbcsqlr18.rll "$MSODBC_RESOURCE_DIR/"
+
+# Register it with unixODBC via a self-contained odbcinst.ini (no root/apt needed)
+ODBC_CONF_DIR="$PDO_LAYER/odbc"
+mkdir -p "$ODBC_CONF_DIR"
+DRIVER_SO_PATH=$(find "$MSODBC_LIB_DIR" -maxdepth 1 -type f -name 'libmsodbcsql-18*.so.*' -print -quit)
+if [[ -z "$DRIVER_SO_PATH" ]]; then
+    echo "ERROR: Microsoft ODBC Driver library was not found after extraction."
+    exit 1
+fi
+if [[ ! -f "$MSODBC_RESOURCE_DIR/msodbcsqlr18.rll" ]]; then
+    echo "ERROR: Microsoft ODBC Driver resource file was not found after extraction."
+    exit 1
+fi
+DRIVER_SO=$(basename "$DRIVER_SO_PATH")
+cat > "$ODBC_CONF_DIR/odbcinst.ini" <<EOF
 [ODBC Driver 18 for SQL Server]
 Description=Microsoft ODBC Driver 18 for SQL Server
 Driver=$MSODBC_LIB_DIR/$DRIVER_SO
 UsageCount=1
 EOF
 
-    # 5. Create CNB environment subdirectories properly
-    mkdir -p "$PDO_LAYER/env.build"
-    mkdir -p "$PDO_LAYER/env.launch"
+# 5. Create CNB environment subdirectories properly
+mkdir -p "$PDO_LAYER/env.build"
+mkdir -p "$PDO_LAYER/env.launch"
 
-    LAYER_LIBRARY_PATH="$EXT_DIR:$MSODBC_LIB_DIR"
-    echo -n "$LAYER_LIBRARY_PATH" > "$PDO_LAYER/env.build/LD_LIBRARY_PATH.append"
-    echo -n ":"       > "$PDO_LAYER/env.build/LD_LIBRARY_PATH.delim"
+LAYER_LIBRARY_PATH="$EXT_DIR:$MSODBC_LIB_DIR"
+echo -n "$LAYER_LIBRARY_PATH" > "$PDO_LAYER/env.build/LD_LIBRARY_PATH.append"
+echo -n ":"       > "$PDO_LAYER/env.build/LD_LIBRARY_PATH.delim"
 
-    echo -n "$LAYER_LIBRARY_PATH" > "$PDO_LAYER/env.launch/LD_LIBRARY_PATH.append"
-    echo -n ":"       > "$PDO_LAYER/env.launch/LD_LIBRARY_PATH.delim"
-    # unixODBC resolves ODBCINSTINI relative to ODBCSYSINI; an absolute ODBCINSTINI value is ignored by the driver manager.
-    echo -n "$ODBC_CONF_DIR" > "$PDO_LAYER/env.build/ODBCSYSINI.override"
-    echo -n "$ODBC_CONF_DIR" > "$PDO_LAYER/env.launch/ODBCSYSINI.override"
-    echo -n "odbcinst.ini" > "$PDO_LAYER/env.build/ODBCINSTINI.override"
-    echo -n "odbcinst.ini" > "$PDO_LAYER/env.launch/ODBCINSTINI.override"
+echo -n "$LAYER_LIBRARY_PATH" > "$PDO_LAYER/env.launch/LD_LIBRARY_PATH.append"
+echo -n ":"       > "$PDO_LAYER/env.launch/LD_LIBRARY_PATH.delim"
+# unixODBC resolves ODBCINSTINI relative to ODBCSYSINI; an absolute ODBCINSTINI value is ignored by the driver manager.
+echo -n "$ODBC_CONF_DIR" > "$PDO_LAYER/env.build/ODBCSYSINI.override"
+echo -n "$ODBC_CONF_DIR" > "$PDO_LAYER/env.launch/ODBCSYSINI.override"
+echo -n "odbcinst.ini" > "$PDO_LAYER/env.build/ODBCINSTINI.override"
+echo -n "odbcinst.ini" > "$PDO_LAYER/env.launch/ODBCINSTINI.override"
 
-    # Immediate shell export so local commands in this script work
-    export LD_LIBRARY_PATH="$LAYER_LIBRARY_PATH${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    export ODBCSYSINI="$ODBC_CONF_DIR"
-    export ODBCINSTINI="odbcinst.ini"
+# Immediate shell export so local commands in this script work
+export LD_LIBRARY_PATH="$LAYER_LIBRARY_PATH${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export ODBCSYSINI="$ODBC_CONF_DIR"
+export ODBCINSTINI="odbcinst.ini"
 
-    # 6. Enable PHP extensions in php.ini
-    PHP_INI=$(php -i | awk -F'=> ' '/Loaded Configuration File/ {print $2}')
+# 6. Enable PHP extensions in php.ini
+PHP_INI=$(php -i | awk -F'=> ' '/Loaded Configuration File/ {print $2}')
 
-    sed -i '/libodbc/d' "$PHP_INI"
-    sed -i '/php_sqlsrv.so/d' "$PHP_INI"
-    sed -i '/php_pdo_sqlsrv.so/d' "$PHP_INI"
+sed -i '/libodbc/d' "$PHP_INI"
+sed -i '/php_sqlsrv.so/d' "$PHP_INI"
+sed -i '/php_pdo_sqlsrv.so/d' "$PHP_INI"
 
-    echo "extension=php_sqlsrv.so" >> "$PHP_INI"
-    echo "extension=php_pdo_sqlsrv.so" >> "$PHP_INI"
+echo "extension=php_sqlsrv.so" >> "$PHP_INI"
+echo "extension=php_pdo_sqlsrv.so" >> "$PHP_INI"
 
-    echo "-----> Microsoft PHP Extensions successfully injected!"
+echo "-----> Microsoft PHP Extensions successfully injected!"
 
-    # Test
-    php -m | grep sqlsrv
-
-fi
+# Test
+php -m | grep sqlsrv
