@@ -2,11 +2,22 @@
 
 This Cloud Native Buildpack installs the Microsoft SQLSRV and PDO_SQLSRV PHP extensions together with Microsoft ODBC Driver 18 for SQL Server on Linux amd64.
 
+## Supported builders
+
+- `heroku/builder:24` (Ubuntu 24.04 amd64)
+- `heroku/builder:26` (Ubuntu 26.04 amd64)
+
+Artifact versions (`msphpsql` Linux RTW tarballs, `msodbcsql18`, unixODBC `libodbc2` / `libodbcinst2`) are resolved dynamically for the builder’s Ubuntu release and the PHP major.minor version provided by the Heroku PHP buildpack. No package revision is hard-coded in the build script.
+
+## Detection
+
+`bin/detect` participates only when `${COMPOSER:-composer.json}` exists and mentions `ext-sqlsrv`, `ext-pdo_sqlsrv`, or `sqlsrv`. Otherwise it exits `100` (CNB “not detected”). The build plan is left empty on purpose: `heroku/php` does not provide plan entries, so requiring `php` would fail the group.
+
 ## Buildpack order
 
 Run this buildpack after `heroku/php`, because it uses the PHP runtime and `php-config` provided by the PHP buildpack. Run `heroku/procfile` after it when the application uses a `Procfile`.
 
-The buildpack currently supports PHP 8.3, 8.4, and 8.5 non-thread-safe extension artifacts from `msphpsql` 5.13.2.
+The buildpack selects a `msphpsql` release that ships non-thread-safe extension binaries for the detected PHP version (currently expected for PHP 8.3, 8.4, and 8.5).
 
 ## Runtime configuration
 
