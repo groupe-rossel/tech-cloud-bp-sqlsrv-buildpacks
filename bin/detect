@@ -1,3 +1,25 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
+# Respect the same COMPOSER override as heroku/php (custom composer.json filename).
+composer_json="${COMPOSER:-composer.json}"
+
+if [[ ! -f "$composer_json" ]]; then
+    echo "-----> Skipping SQLSRV buildpack: no ${composer_json} found" >&2
+    exit 100
+fi
+
+if ! grep -Eq 'ext-sqlsrv|ext-pdo_sqlsrv|sqlsrv' "$composer_json"; then
+    echo "-----> Skipping SQLSRV buildpack: no sqlsrv / ext-sqlsrv / ext-pdo_sqlsrv in ${composer_json}" >&2
+    exit 100
+fi
+
+# Empty plan on purpose: heroku/php detect does not provide plan entries, so
+# requiring "php" here would make the CNB group fail detection.
+plan_path="${CNB_BUILD_PLAN_PATH:-${2:-}}"
+if [[ -n "$plan_path" ]]; then
+    : > "$plan_path"
+fi
+
+echo "-----> Detected SQLSRV requirement in ${composer_json}"
 exit 0
